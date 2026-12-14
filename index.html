@@ -882,6 +882,15 @@
         let PAGE_SIZE = 200;
         let currentTsvType = 'UNKNOWN';
 
+        // 大容量ファイル対応: CSR / 証明書本体はメモリに保持せず、必要時に元ファイルから読み出す
+        const LAZY_HEADERS = ['CSR', '発行・更新申請-証明書'];
+        const LAZY_MARK    = '\u0001';     // 「値あり（未読込）」を表すプレースホルダ
+        let currentFile     = null;         // File   読み込み元ファイル
+        let currentEncoding = 'shift_jis';  // string 読み込み元の文字コード
+        let rowStart        = null;         // Float64Array 各行のファイル内バイト位置
+        let rowLen          = null;         // Uint32Array  各行のバイト長（改行除く）
+        let lazyColSet      = new Set();    // Set<number>  遅延読み込み対象の列インデックス
+
         // ============================================================
         // Value Mapping
         // ============================================================
@@ -960,58 +969,166 @@
 
         // ============================================================
         // Web Worker Code（インラインBlobで単一HTMLを維持）
-        // MAPS をJSONとして埋め込み、Worker内でパース＋インデックス構築を完結させる
+        // ファイルをストリームで少しずつ読み、行単位でパース＋検索インデックス構築を行う。
+        // ファイル全体を1つの文字列にしないため、ブラウザの文字列長上限（約512MB）を超える
+        // ファイルも扱える。結果は一定行数ごとにメインスレッドへ送る。
         // ============================================================
-        function createWorkerCode() {
-            return `
-const MAPS_ACME = ${JSON.stringify(MAPS_ACME)};
-const MAPS_CERT = ${JSON.stringify(MAPS_CERT)};
+        function workerMain() {
+            const BATCH_ROWS = 4000;
 
-function resolveMapping(header, value, tsvType) {
-    const activeMap = tsvType === 'ACME' ? MAPS_ACME : (tsvType === 'CERT' ? MAPS_CERT : null);
-    if (activeMap && activeMap[header] && activeMap[header][value]) {
-        return activeMap[header][value];
-    }
-    return value;
-}
+            function resolveMapping(header, value, tsvType) {
+                const activeMap = tsvType === 'ACME' ? MAPS_ACME : (tsvType === 'CERT' ? MAPS_CERT : null);
+                if (activeMap && activeMap[header] && activeMap[header][value]) {
+                    return activeMap[header][value];
+                }
+                return value;
+            }
 
-self.onmessage = function(e) {
-    const text = e.data;
-    const lines = text.split(/\\r?\\n/);
+            self.onmessage = async function(e) {
+                try {
+                    await parseFile(e.data.file);
+                } catch (err) {
+                    self.postMessage({ type: 'error', message: String((err && err.message) || err) });
+                }
+            };
 
-    if (lines.length < 1) {
-        self.postMessage({ headers: [], allData: [], searchIndex: [], tsvType: 'UNKNOWN' });
-        return;
-    }
+            async function parseFile(file) {
+                // 文字コード判定（BOM付きUTF-8以外は Shift_JIS とみなす）
+                const head = new Uint8Array(await file.slice(0, 3).arrayBuffer());
+                let encoding = 'shift_jis';
+                let skip = 0;
+                if (head[0] === 0xEF && head[1] === 0xBB && head[2] === 0xBF) {
+                    encoding = 'utf-8';
+                    skip = 3;
+                } else if ((head[0] === 0xFF && head[1] === 0xFE) || (head[0] === 0xFE && head[1] === 0xFF)) {
+                    throw new Error('UTF-16 のファイルには対応していません。');
+                }
+                const decoder = new TextDecoder(encoding);
 
-    const headers = lines[0].split('\\t');
-    const colCount = headers.length;
+                let headers  = null;
+                let colCount = 0;
+                let tsvType  = 'UNKNOWN';
+                let isLazy   = [];
+                const lazyCols = [];
 
-    // TSVタイプ判定
-    let tsvType = 'UNKNOWN';
-    if (colCount === 20)       tsvType = 'ACME';
-    else if (colCount >= 46)   tsvType = 'CERT';
+                let rows   = [];
+                let search = [];
+                let cap    = 1 << 16;
+                let starts = new Float64Array(cap);
+                let lens   = new Uint32Array(cap);
+                let n      = 0;
 
-    const allData     = [];
-    const searchIndex = [];
+                function flush() {
+                    if (rows.length === 0) return;
+                    self.postMessage({ type: 'rows', rows, search });
+                    rows = [];
+                    search = [];
+                }
 
-    for (let i = 1; i < lines.length; i++) {
-        if (!lines[i].trim()) continue;
-        const row = lines[i].split('\\t');
-        allData.push(row);
+                // bytes[start, end) が1行（改行 LF は含まない）。fileOffset は bytes[0] のファイル内位置。
+                // Shift_JIS / UTF-8 とも、マルチバイト文字の中に LF・TAB のバイトは現れないので
+                // バイト単位で行を切り出してよい。
+                function handleLine(bytes, start, end, fileOffset) {
+                    if (end > start && bytes[end - 1] === 13) end--;   // CRLF の CR を除く
+                    const line = decoder.decode(bytes.subarray(start, end));
 
-        // 検索インデックスの構築（コードマッピング展開済み・小文字化）
-        const parts = new Array(colCount);
-        for (let j = 0; j < colCount; j++) {
-            const val = row[j] || '';
-            parts[j] = resolveMapping(headers[j], val, tsvType).toLowerCase();
+                    if (headers === null) {
+                        headers  = line.split('\t');
+                        colCount = headers.length;
+                        if (colCount === 20)     tsvType = 'ACME';
+                        else if (colCount >= 46) tsvType = 'CERT';
+                        isLazy = headers.map(h => LAZY_HEADERS.includes(h));
+                        isLazy.forEach((v, i) => { if (v) lazyCols.push(i); });
+                        return;
+                    }
+
+                    if (!line.trim()) return;
+                    const row = line.split('\t');
+
+                    // 大容量列は中身を保持せず、「値あり」の印だけ残す
+                    for (let k = 0; k < lazyCols.length; k++) {
+                        const j = lazyCols[k];
+                        if (row[j] && row[j].trim() !== '') row[j] = LAZY_MARK;
+                    }
+
+                    // 検索インデックスの構築（コードマッピング展開済み・小文字化）
+                    const parts = new Array(colCount);
+                    for (let j = 0; j < colCount; j++) {
+                        parts[j] = isLazy[j] ? '' : resolveMapping(headers[j], row[j] || '', tsvType).toLowerCase();
+                    }
+
+                    if (n === cap) {
+                        cap *= 2;
+                        const s2 = new Float64Array(cap); s2.set(starts); starts = s2;
+                        const l2 = new Uint32Array(cap);  l2.set(lens);   lens = l2;
+                    }
+                    starts[n] = fileOffset + start;
+                    lens[n]   = end - start;
+                    n++;
+
+                    rows.push(row);
+                    search.push(parts.join('\t'));
+                }
+
+                const reader = file.slice(skip).stream().getReader();
+                const total  = file.size || 1;
+                let carry     = null;   // 前のチャンクの行の途中（Uint8Array）
+                let carryBase = skip;   // 次に処理するバッファ先頭のファイル内位置
+                let bytesRead = skip;
+                let lastPct   = -1;
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    bytesRead += value.length;
+
+                    let buf = value;
+                    if (carry) {
+                        buf = new Uint8Array(carry.length + value.length);
+                        buf.set(carry);
+                        buf.set(value, carry.length);
+                    }
+
+                    let pos = 0;
+                    while (true) {
+                        const nl = buf.indexOf(10, pos);
+                        if (nl === -1) break;
+                        handleLine(buf, pos, nl, carryBase);
+                        pos = nl + 1;
+                    }
+                    carry      = pos < buf.length ? buf.slice(pos) : null;
+                    carryBase += pos;
+
+                    if (rows.length >= BATCH_ROWS) flush();
+
+                    const pct = Math.floor(bytesRead / total * 100);
+                    if (pct !== lastPct) {
+                        lastPct = pct;
+                        self.postMessage({ type: 'progress', pct, rows: n });
+                    }
+                }
+                if (carry) handleLine(carry, 0, carry.length, carryBase);   // 改行で終わらない最終行
+                flush();
+
+                if (headers === null) throw new Error('ファイルが空です。');
+
+                const rowStart = starts.slice(0, n);
+                const rowLen   = lens.slice(0, n);
+                self.postMessage(
+                    { type: 'done', headers, tsvType, encoding, lazyCols, rowStart, rowLen },
+                    [rowStart.buffer, rowLen.buffer]
+                );
+            }
         }
-        searchIndex.push(parts.join('\\t'));
-    }
 
-    self.postMessage({ headers, allData, searchIndex, tsvType });
-};
-`;
+        function createWorkerCode() {
+            return [
+                `const MAPS_ACME = ${JSON.stringify(MAPS_ACME)};`,
+                `const MAPS_CERT = ${JSON.stringify(MAPS_CERT)};`,
+                `const LAZY_HEADERS = ${JSON.stringify(LAZY_HEADERS)};`,
+                `const LAZY_MARK = ${JSON.stringify(LAZY_MARK)};`,
+                `(${workerMain.toString()})();`
+            ].join('\n');
         }
 
         // ============================================================
@@ -1053,51 +1170,80 @@ self.onmessage = function(e) {
             showLoading(`読み込み中: ${newestFile.name}`);
             fileInfo.textContent = `読み込み中: ${newestFile.name}`;
 
-            const reader = new FileReader();
-            reader.onload = function(e) {
-                startWorkerParse(e.target.result, newestFile.name);
-            };
-            reader.onerror = function() {
-                hideLoading();
-                alert('ファイルの読み込みに失敗しました。');
-                fileInfo.textContent = 'エラー';
-            };
-            reader.readAsText(newestFile, 'Shift_JIS');
+            startWorkerParse(newestFile);
         }
 
         // ============================================================
         // Web Worker によるパース＋インデックス構築
         // ============================================================
-        function startWorkerParse(text, filename) {
+        function startWorkerParse(file) {
             showLoading('データを解析中...');
 
             const workerBlob = new Blob([createWorkerCode()], { type: 'application/javascript' });
             const workerUrl  = URL.createObjectURL(workerBlob);
             const worker     = new Worker(workerUrl);
 
-            worker.onmessage = function({ data }) {
+            // 読み込みが完了するまで現在の表示データは差し替えない
+            const newData   = [];
+            const newSearch = [];
+
+            function finish() {
                 URL.revokeObjectURL(workerUrl);
                 worker.terminate();
+            }
 
-                onParseComplete(data, filename);
+            function fail(message) {
+                finish();
+                hideLoading();
+                alert('データ解析中にエラーが発生しました: ' + message);
+                fileInfo.textContent = 'エラー';
+            }
+
+            worker.onmessage = function({ data }) {
+                if (data.type === 'rows') {
+                    for (let i = 0; i < data.rows.length; i++) {
+                        newData.push(data.rows[i]);
+                        newSearch.push(data.search[i]);
+                    }
+                } else if (data.type === 'progress') {
+                    showLoading(`データを解析中... ${data.pct}% (${data.rows.toLocaleString()} 件)`);
+                } else if (data.type === 'done') {
+                    finish();
+                    try {
+                        onParseComplete({
+                            headers: data.headers, allData: newData, searchIndex: newSearch, tsvType: data.tsvType,
+                            file, encoding: data.encoding, lazyCols: data.lazyCols,
+                            rowStart: data.rowStart, rowLen: data.rowLen
+                        }, file.name);
+                    } catch (err) {
+                        console.error(err);
+                        hideLoading();
+                        alert('データの表示中にエラーが発生しました: ' + err.message);
+                        fileInfo.textContent = 'エラー';
+                    }
+                } else if (data.type === 'error') {
+                    fail(data.message);
+                }
             };
 
             worker.onerror = function(err) {
-                URL.revokeObjectURL(workerUrl);
-                hideLoading();
-                alert('データ解析中にエラーが発生しました: ' + err.message);
-                fileInfo.textContent = 'エラー';
+                fail(err.message);
             };
 
-            worker.postMessage(text);
+            worker.postMessage({ file });
         }
 
-        function onParseComplete({ headers: h, allData: d, searchIndex: si, tsvType: t }, filename) {
+        function onParseComplete(result, filename) {
             // 状態を更新
-            headers     = h;
-            allData     = d;
-            searchIndex = si;
-            currentTsvType = t;
+            headers     = result.headers;
+            allData     = result.allData;
+            searchIndex = result.searchIndex;
+            currentTsvType  = result.tsvType;
+            currentFile     = result.file;
+            currentEncoding = result.encoding;
+            rowStart        = result.rowStart;
+            rowLen          = result.rowLen;
+            lazyColSet      = new Set(result.lazyCols);
 
             // ヘッダインデックスマップを構築
             headerIndexMap = {};
@@ -1305,7 +1451,7 @@ self.onmessage = function(e) {
                 headers.forEach((header, hi) => {
                     const td = document.createElement('td');
                     td.dataset.col = header;
-                    td.innerHTML = formatCellDisplay(header, rowArr[hi] || '', rowArr);
+                    td.innerHTML = formatCellDisplay(header, rowArr[hi] || '', rowArr, rowIdx);
                     if (!columnVisibility[header]) td.classList.add('hidden-col');
                     tr.appendChild(td);
                 });
@@ -1420,7 +1566,8 @@ self.onmessage = function(e) {
 
         function updateSearchColumnOptions() {
             searchColumnSelect.innerHTML = '<option value="all">すべての列</option>';
-            headers.forEach(header => {
+            headers.forEach((header, i) => {
+                if (lazyColSet.has(i)) return;   // CSR / 証明書本体は検索対象外
                 const opt = document.createElement('option');
                 opt.value = header;
                 opt.textContent = header;
@@ -1470,18 +1617,40 @@ self.onmessage = function(e) {
         // ============================================================
         // Export（filteredIndices の順序・内容をエクスポート）
         // ============================================================
-        function exportData() {
+        // 元ファイルから行単位で読み直して出力する（CSR / 証明書本体はメモリに無いため）
+        async function exportData() {
             if (filteredIndices.length === 0) {
                 alert('エクスポートするデータがありません。');
                 return;
             }
 
-            let tsvContent = '\uFEFF' + headers.join('\t') + '\n';
-            filteredIndices.forEach(idx => {
-                tsvContent += allData[idx].join('\t') + '\n';
-            });
+            const CHUNK_ROWS = 2000;
+            const indices = filteredIndices.slice();
+            const decoder = new TextDecoder(currentEncoding);
+            const outParts = ['\uFEFF' + headers.join('\t') + '\n'];
 
-            const blob = new Blob([tsvContent], { type: 'text/tab-separated-values;charset=utf-8;' });
+            try {
+                for (let i = 0; i < indices.length; i += CHUNK_ROWS) {
+                    showLoading(`エクスポート中... ${Math.floor(i / indices.length * 100)}%`);
+                    const pieces = [];
+                    const end = Math.min(i + CHUNK_ROWS, indices.length);
+                    for (let k = i; k < end; k++) {
+                        const idx = indices[k];
+                        pieces.push(currentFile.slice(rowStart[idx], rowStart[idx] + rowLen[idx]), '\n');
+                    }
+                    const buf = await new Blob(pieces).arrayBuffer();
+                    // 文字列のまま溜めずBlob化する（合計が文字列長上限を超えても扱えるように）
+                    outParts.push(new Blob([decoder.decode(buf)]));
+                }
+            } catch (err) {
+                console.error(err);
+                hideLoading();
+                alert('エクスポートに失敗しました。元のファイルが移動・変更された場合は、読み込み直してください。');
+                return;
+            }
+            hideLoading();
+
+            const blob = new Blob(outParts, { type: 'text/tab-separated-values;charset=utf-8;' });
             const url  = URL.createObjectURL(blob);
             const a    = document.createElement('a');
             a.href     = url;
@@ -1489,7 +1658,7 @@ self.onmessage = function(e) {
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
-            URL.revokeObjectURL(url);
+            setTimeout(() => URL.revokeObjectURL(url), 60000);
         }
 
         // ============================================================
@@ -1544,9 +1713,30 @@ self.onmessage = function(e) {
             URL.revokeObjectURL(url);
         }
 
-        function downloadCert(element, type) {
-            const b64Content  = element.getAttribute('data-content');
-            const rawContent  = decodeBase64(b64Content);
+        // 遅延読み込み列のセル値を、元ファイルの該当行だけ読み直して取得する
+        async function readLazyCell(rowIdx, colIdx) {
+            const start = rowStart[rowIdx];
+            const buf   = await currentFile.slice(start, start + rowLen[rowIdx]).arrayBuffer();
+            const line  = new TextDecoder(currentEncoding).decode(buf);
+            return line.split('\t')[colIdx] || '';
+        }
+
+        async function getElementContent(element) {
+            if (element.hasAttribute('data-row')) {
+                try {
+                    return await readLazyCell(Number(element.getAttribute('data-row')), Number(element.getAttribute('data-colidx')));
+                } catch (err) {
+                    console.error(err);
+                    alert('内容を読み出せませんでした。元のファイルが移動・変更された場合は、読み込み直してください。');
+                    return null;
+                }
+            }
+            return decodeBase64(element.getAttribute('data-content'));
+        }
+
+        async function downloadCert(element, type) {
+            const rawContent  = await getElementContent(element);
+            if (rawContent === null) return;
             const baseFilename = element.getAttribute('data-filename') || 'download';
 
             let pemContent = '';
@@ -1563,10 +1753,11 @@ self.onmessage = function(e) {
             triggerDownload(pemContent, filename);
         }
 
-        function openModal(title, element) {
-            const b64Content = element.getAttribute('data-content');
+        async function openModal(title, element) {
+            const content = await getElementContent(element);
+            if (content === null) return;
             document.getElementById('modal-title').textContent = title;
-            document.getElementById('modal-text').textContent  = decodeBase64(b64Content);
+            document.getElementById('modal-text').textContent  = content;
             document.getElementById('content-modal').classList.add('show');
         }
 
@@ -1652,13 +1843,15 @@ self.onmessage = function(e) {
          * @param {string} header  列名
          * @param {string} value   セルの生値
          * @param {string[]} rowArr  行データ配列（headerIndexMap 経由でアクセス）
+         * @param {number} rowIdx  allData 内の行インデックス（遅延読み込み列の読み出しに使用）
          */
-        function formatCellDisplay(header, value, rowArr) {
+        function formatCellDisplay(header, value, rowArr, rowIdx) {
             let processed = processCellValue(header, value);
 
             // 大容量コンテンツ列（CSR / 証明書）
-            if ((header === 'CSR' || header === '発行・更新申請-証明書') && processed.trim() !== '') {
-                const b64 = encodeBase64(processed);
+            if (LAZY_HEADERS.includes(header) && processed.trim() !== '') {
+                // 中身は保持していないので、行番号と列番号だけ埋め込み、クリック時に元ファイルから読む
+                const ref = `data-row="${rowIdx}" data-colidx="${headerIndexMap[header]}"`;
 
                 let baseFilename = 'download';
                 const dnsIdx  = headerIndexMap['dNSName'];
@@ -1678,8 +1871,8 @@ self.onmessage = function(e) {
 
                 return `
                     <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
-                        <button class="btn btn-outline btn-sm" onclick="openModal('${header}', this)" data-content="${b64}">内容を表示</button>
-                        <button class="btn btn-sm" onclick="downloadCert(this, '${header}')" data-content="${b64}" data-filename="${baseFilename}">
+                        <button class="btn btn-outline btn-sm" onclick="openModal('${header}', this)" ${ref}>内容を表示</button>
+                        <button class="btn btn-sm" onclick="downloadCert(this, '${header}')" ${ref} data-filename="${baseFilename}">
                             <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
                             </svg>ダウンロード
